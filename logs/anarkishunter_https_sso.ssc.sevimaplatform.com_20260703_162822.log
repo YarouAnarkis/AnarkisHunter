@@ -1,0 +1,15 @@
+2026-07-03 16:28:22 | INFO     | anarkishunter | Log started → D:\tolls\AnarkisHunter\logs\anarkishunter_https_sso.ssc.sevimaplatform.com_20260703_162822.log
+2026-07-03 16:28:22 | INFO     | anarkishunter | Scan started: https://sso.ssc.sevimaplatform.com | threads=10 timeout=10
+2026-07-03 16:28:22 | INFO     | anarkishunter | recon_ssl: 0 finding(s)
+2026-07-03 16:28:23 | INFO     | anarkishunter | recon_tech: 1 finding(s)
+2026-07-03 16:28:23 | INFO     | anarkishunter | recon_headers: 7 finding(s)
+2026-07-03 16:28:23 | INFO     | anarkishunter | recon_dns: 3 finding(s)
+2026-07-03 16:28:24 | INFO     | anarkishunter | recon_robots: 0 finding(s)
+2026-07-03 16:28:26 | INFO     | anarkishunter | recon_js: 2 finding(s)
+2026-07-03 16:28:26 | INFO     | anarkishunter | recon_comments: 10 finding(s)
+2026-07-03 16:28:27 | INFO     | anarkishunter | recon_ip: 0 finding(s)
+2026-07-03 16:28:33 | INFO     | anarkishunter | recon_whois: 0 finding(s)
+2026-07-03 16:28:33 | INFO     | anarkishunter | recon_email: 1 finding(s)
+2026-07-03 16:28:41 | INFO     | anarkishunter | recon_links: 1 finding(s)
+2026-07-03 16:28:56 | INFO     | anarkishunter | recon_wayback: 0 finding(s)
+2026-07-03 16:28:56 | INFO     | anarkishunter | Scan completed: 25 findings
