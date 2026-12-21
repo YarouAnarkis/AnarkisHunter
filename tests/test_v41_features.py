@@ -327,6 +327,17 @@ class TestCliV41(unittest.TestCase):
         finally:
             configure_http(proxies=[], jitter=0.0)
 
+    def test_impersonate_config(self):
+        from modules.utils.utils_request import configure_http, HTTPClient
+        configure_http(impersonate="chrome124")
+        try:
+            c = HTTPClient(timeout=1)
+            self.assertEqual(c.impersonate, "chrome124")
+            self.assertTrue(c._cffi_sync is None and c._cffi_async is None)
+        finally:
+            configure_http(impersonate="")
+        self.assertIsNone(HTTPClient(timeout=1).impersonate)
+
     def test_resume_skips_completed_exploit(self):
         import webpentest as wp
         from modules.utils.utils_resume import ScanCheckpoint

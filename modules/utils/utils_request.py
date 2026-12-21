@@ -113,6 +113,11 @@ _GLOBAL_PROXIES: List[str] = []
 _PROXY_CYCLE = itertools.cycle([None])  # diisi ulang oleh configure_http
 _GLOBAL_JITTER: float = 0.0               # jeda acak 0..jitter detik per request
 
+# ── curl_cffi impersonation (tembus Cloudflare/WAF yang cek TLS fingerprint) ─
+# Contoh: --impersonate chrome  → semua request sync/async lewat curl_cffi
+# dengan TLS/HTTP2 fingerprint Chrome. Butuh package `curl_cffi` (opsional).
+_GLOBAL_IMPERSONATE: Optional[str] = None
+
 
 def configure_http(
     user_agent: Optional[str] = None,
@@ -123,10 +128,14 @@ def configure_http(
     verify_ssl: Optional[bool] = None,
     proxies: Optional[List[str]] = None,
     jitter: Optional[float] = None,
+    impersonate: Optional[str] = None,
 ) -> None:
     """Set UA / header / cache / rate-limit / refresh callback / proxy / jitter global."""
     global _GLOBAL_USER_AGENT, _CACHE_ENABLED, _GLOBAL_RPS, _GLOBAL_SESSION_REFRESH
     global _GLOBAL_VERIFY_SSL, _GLOBAL_PROXIES, _PROXY_CYCLE, _GLOBAL_JITTER
+    global _GLOBAL_IMPERSONATE
+    if impersonate is not None:
+        _GLOBAL_IMPERSONATE = (impersonate or "").strip() or None
     if user_agent:
         _GLOBAL_USER_AGENT = user_agent
     if headers:
@@ -242,7 +251,14 @@ class HTTPResponse:
         self.text = response.text
         self.url = str(response.url)
         self.elapsed = type("Elapsed", (), {"total_seconds": lambda s=elapsed: elapsed})()
-        self.cookies = response.cookies
+        cookies = response.cookies
+        if not hasattr(cookies, "jar"):
+            # curl_cffi Cookies → dict (keys/get/iter konsisten dengan kode lain)
+            try:
+                cookies = dict(cookies)
+            except Exception:
+                cookies = {}
+        self.cookies = cookies
 
     def json(self):
         return self._response.json()
@@ -306,6 +322,10 @@ class HTTPClient:
         self._sync_lock = threading.Lock()
         self._loop: Optional[asyncio.AbstractEventLoop] = None
         self._closed = False
+        # curl_cffi (opsional): dipakai kalau --impersonate di-set
+        self.impersonate = _GLOBAL_IMPERSONATE
+        self._cffi_sync = None
+        self._cffi_async = None
 
     def _client_kwargs(self) -> Dict[str, Any]:
         kwargs: Dict[str, Any] = {
@@ -338,6 +358,53 @@ class HTTPClient:
             self._sync_client = self._build_sync_client()
         return self._sync_client
 
+    # ─── curl_cffi backend (opsional, --impersonate) ─────────────────────────
+    def _ensure_cffi_sync(self):
+        if self._cffi_sync is None:
+            from curl_cffi import requests as cffi_requests  # type: ignore
+            sess = cffi_requests.Session(impersonate=self.impersonate or "chrome")
+            for k, v in self.headers.items():
+                try:
+                    sess.headers[k] = v
+                except Exception:
+                    pass
+            self._cffi_sync = sess
+        return self._cffi_sync
+
+    async def _ensure_cffi_async(self):
+        if self._cffi_async is None:
+            from curl_cffi import requests as cffi_requests  # type: ignore
+            sess = cffi_requests.AsyncSession(impersonate=self.impersonate or "chrome")
+            for k, v in self.headers.items():
+                try:
+                    sess.headers[k] = v
+                except Exception:
+                    pass
+            self._cffi_async = sess
+        return self._cffi_async
+
+    def _cffi_kwargs(self, kwargs: Dict[str, Any]) -> Dict[str, Any]:
+        """Terjemahkan kwargs gaya httpx ke curl_cffi.requests."""
+        out: Dict[str, Any] = {}
+        for k in ("params", "data", "json", "files", "content", "headers", "verify"):
+            if kwargs.get(k) is not None:
+                out[k] = kwargs[k]
+        timeout = kwargs.get("timeout")
+        try:
+            out["timeout"] = float(timeout) if timeout else float(self.timeout)
+        except Exception:
+            out["timeout"] = float(self.timeout)
+        out["allow_redirects"] = kwargs.get(
+            "allow_redirects", kwargs.get("follow_redirects", self.follow_redirects)
+        )
+        out["verify"] = self.verify_ssl if out.get("verify") is None else out["verify"]
+        if self.proxy:
+            out["proxies"] = {"http": self.proxy, "https": self.proxy}
+        return out
+
+    def _cffi_sync_request(self, method: str, url: str, **kwargs):
+        return self._ensure_cffi_sync().request(method, url, **self._cffi_kwargs(kwargs))
+
     def _sync_request(self, method: str, url: str, **kwargs) -> Optional[HTTPResponse]:
         """Sync request dengan cache, rate-limit, retry/backoff, dan session refresh."""
         global _CACHE_HITS, _CACHE_MISSES
@@ -354,14 +421,17 @@ class HTTPClient:
                     _CACHE_HITS += 1
                     return hit
 
-        client = self._ensure_sync_client()
+        client = None if self.impersonate else self._ensure_sync_client()
         refreshed = False
 
         for attempt in range(self.max_retries):
             _throttle()
             start = time.time()
             try:
-                response = client.request(method, url, **kwargs)
+                if self.impersonate:
+                    response = self._cffi_sync_request(method, url, **kwargs)
+                else:
+                    response = client.request(method, url, **kwargs)
                 elapsed = time.time() - start
                 _note_status(response.status_code)
 
@@ -385,7 +455,13 @@ class HTTPClient:
                             if new_cookie:
                                 refreshed = True
                                 self.cookies = _parse_cookie_string(new_cookie)
-                                client.headers["Cookie"] = new_cookie
+                                if self.impersonate:
+                                    try:
+                                        self._cffi_sync.headers["Cookie"] = new_cookie
+                                    except Exception:
+                                        pass
+                                else:
+                                    client.headers["Cookie"] = new_cookie
                                 self.stats.record(retry=True)
                                 continue
                         except Exception:
@@ -444,12 +520,16 @@ class HTTPClient:
         if self.delay > 0:
             await asyncio.sleep(self.delay)
 
-        client = await self._ensure_client()
+        client = None if self.impersonate else await self._ensure_client()
 
         for attempt in range(self.max_retries):
             start = time.time()
             try:
-                response = await client.request(method, url, **kwargs)
+                if self.impersonate:
+                    cffi_client = await self._ensure_cffi_async()
+                    response = await cffi_client.request(method, url, **self._cffi_kwargs(kwargs))
+                else:
+                    response = await client.request(method, url, **kwargs)
                 elapsed = time.time() - start
 
                 if response.status_code == 429:
@@ -561,6 +641,14 @@ class HTTPClient:
         return self._sync_request(method.upper(), url, **kwargs)
 
     async def aclose(self):
+        if self._cffi_async is not None:
+            try:
+                res = self._cffi_async.close()
+                if hasattr(res, "__await__"):
+                    await res
+            except Exception:
+                pass
+            self._cffi_async = None
         if self._async_client and not self._closed:
             await self._async_client.aclose()
             self._async_client = None
@@ -568,6 +656,12 @@ class HTTPClient:
 
     def close(self):
         with self._sync_lock:
+            if self._cffi_sync is not None:
+                try:
+                    self._cffi_sync.close()
+                except Exception:
+                    pass
+                self._cffi_sync = None
             if self._sync_client is not None and not self._sync_client.is_closed:
                 try:
                     self._sync_client.close()
