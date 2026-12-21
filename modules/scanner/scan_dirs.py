@@ -19,6 +19,7 @@ sys.path.insert(0, str(Path(__file__).resolve().parents[2]))
 from modules.utils.utils_request import HTTPClient, normalize_url, async_batch_request
 from modules.utils.utils_wordlist import wordlist_manager
 from modules.utils.utils_scan_async import run_async
+from modules.utils.utils_soft404 import Soft404Detector
 from modules.utils.report import ScanResult
 
 
@@ -32,6 +33,7 @@ async def _async_dir_scan(
     timeout: int,
     delay: float = 0,
     proxy: Optional[str] = None,
+    detector: Optional[Soft404Detector] = None,
 ) -> List[Dict]:
     urls = [base_url.rstrip("/") + "/" + p.lstrip("/") for p in paths]
     found = []
@@ -39,6 +41,9 @@ async def _async_dir_scan(
     async with HTTPClient(timeout=timeout, threads=threads, delay=delay, proxy=proxy) as client:
         def _filter_result(url: str, resp) -> Optional[Dict]:
             if resp and resp.status_code in INTERESTING_CODES:
+                # Buang response yang sama dengan halaman "not found" server.
+                if detector is not None and detector.is_soft_404(resp):
+                    return None
                 path = url.replace(base_url.rstrip("/") + "/", "")
                 return {
                     "path": path,
@@ -94,7 +99,16 @@ def run_dir_scan(
     }
 
     try:
-        found = run_async(_async_dir_scan(base_url, paths, threads, timeout, delay, proxy))
+        # Kalibrasi soft-404: request path acak dulu → buang catch-all 200.
+        detector = None
+        try:
+            with HTTPClient(timeout=timeout, proxy=proxy) as cal_client:
+                detector = Soft404Detector(cal_client, base_url)
+            result["soft404"] = detector.active
+            result["soft404_summary"] = detector.summary()
+        except Exception:
+            detector = None
+        found = run_async(_async_dir_scan(base_url, paths, threads, timeout, delay, proxy, detector))
         result["found"] = found
         for res in found:
             result["by_status"][res["status"]] = result["by_status"].get(res["status"], 0) + 1

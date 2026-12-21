@@ -63,15 +63,46 @@ def _check_sqli(base_resp, test_resp, payload: str, elapsed: float = 0) -> Optio
     if err:
         return {"type": "Error-based", "evidence": err}
 
-    is_time = any(t in payload.upper() for t in ["SLEEP", "WAITFOR", "PG_SLEEP"])
-    if is_time and elapsed > 4.5:
-        return {"type": "Time-based", "evidence": f"Response delayed {elapsed:.1f}s"}
+    is_time = any(t in payload.upper() for t in ["SLEEP(", "WAITFOR", "PG_SLEEP("])
+    if is_time and elapsed > 4.0:
+        return {
+            "type": "Time-based",
+            "evidence": f"Response delayed {elapsed:.2f}s (measured)",
+            "confidence": 90,
+        }
 
-    if base_resp:
-        size_diff = abs(len(test_resp.content) - len(base_resp.content))
-        if size_diff > 200 and ("OR '1'='1'" in payload or "OR 1=1" in payload):
-            return {"type": "Boolean-based", "evidence": f"Response size diff: {size_diff} bytes"}
+    return None
 
+
+def _check_boolean_pair(client, url: str, param: str, base_resp, true_resp,
+                        payload: str) -> Optional[Dict]:
+    """
+    Boolean differential test: TRUE payload harus ≈ baseline, FALSE payload
+    harus berbeda nyata dari TRUE. Tanpa ini, 'OR 1=1' cuma menebak.
+    """
+    false_payload = payload.replace("'1'='1'", "'1'='2'").replace("1=1", "1=2")
+    if false_payload == payload:
+        return None
+    try:
+        false_url = inject_param(url, param, false_payload)
+        false_resp = client.get(false_url)
+    except Exception:
+        return None
+    if not false_resp or not base_resp:
+        return None
+    base_len, true_len, false_len = len(base_resp.content), len(true_resp.content), len(false_resp.content)
+    true_matches_baseline = abs(true_len - base_len) <= 50
+    false_differs = abs(false_len - base_len) > 50
+    true_false_diff = abs(false_len - true_len) > 50
+    if true_matches_baseline and false_differs and true_false_diff:
+        return {
+            "type": "Boolean-based",
+            "evidence": (
+                f"TRUE={true_len}B (≈baseline {base_len}B), "
+                f"FALSE={false_len}B (payload: {false_payload})"
+            ),
+            "confidence": 75,
+        }
     return None
 
 
@@ -126,6 +157,7 @@ def run_sqli_scan(
             seen = set()
 
             for param in params:
+                found_for_param = False
                 for payload in payloads:
                     if not test_time_based and "SLEEP" in payload.upper():
                         continue
@@ -140,14 +172,25 @@ def run_sqli_scan(
                             continue
 
                         is_time_based = any(
-                            t in actual_payload.upper() for t in ["SLEEP", "WAITFOR", "PG_SLEEP"]
+                            t in actual_payload.upper() for t in ["SLEEP(", "WAITFOR", "PG_SLEEP("]
                         )
+                        is_boolean = any(
+                            t in actual_payload.upper() for t in ["'1'='1'", "OR 1=1", "'1' = '1'"]
+                        ) and not is_time_based
 
-                        def check_fn(base, test, p=actual_payload, itb=is_time_based):
-                            elapsed = 0
-                            if itb:
-                                elapsed = 5.0
-                            hit = _check_sqli(base, test, p, elapsed)
+                        def check_fn(base, test, p=actual_payload, itb=is_time_based,
+                                     ibool=is_boolean, _url=test_url):
+                            if ibool:
+                                hit = _check_boolean_pair(client, _url, param, base, test, p)
+                            else:
+                                # Waktu NYATA dari response — bukan konstanta!
+                                elapsed = 0.0
+                                if itb and test is not None:
+                                    try:
+                                        elapsed = float(test.elapsed.total_seconds())
+                                    except Exception:
+                                        elapsed = 0.0
+                                hit = _check_sqli(base, test, p, elapsed)
                             if hit:
                                 hit["technique"] = variant.get("technique", "original")
                             return hit
@@ -168,6 +211,11 @@ def run_sqli_scan(
                             "verified": True,
                         }
                         result["vulnerabilities"].append(vuln)
+                        found_for_param = True
+                        break
+                    if found_for_param:
+                        break
+                # Satu parameter cukup satu temuan terverifikasi (hemat request).
 
         result["findings"] = analyze_sqli_findings(result)
 

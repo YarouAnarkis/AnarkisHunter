@@ -10,10 +10,14 @@ request:
   path: /
 
 matchers:
+  # "wp-includes" ada di SEMUA halaman WordPress → bukan bukti debug mode.
   - type: word
     words:
       - "WP_DEBUG"
       - "Fatal error:"
       - "PHP Warning:"
-      - "wp-includes"
+      - "PHP Notice:"
+      - "PHP Deprecated:"
     condition: or
+  - type: status
+    status: [200]

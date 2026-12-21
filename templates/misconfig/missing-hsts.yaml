@@ -10,8 +10,11 @@ request:
   path: /
 
 matchers:
-  - type: word
+  # Match jika header HSTS TIDAK ADA di response.
+  - type: header
     words:
       - "Strict-Transport-Security"
-    condition: or
+    negate: true
+  - type: status
+    status: [200, 301, 302]
 

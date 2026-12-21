@@ -69,6 +69,9 @@ def run_rfi_scan(
 
     try:
         with HTTPClient(timeout=timeout) as client:
+            # Baseline: indikator yang sudah ada tanpa payload bukan bukti RFI.
+            base_resp = client.get(url)
+            base_text = (base_resp.text[:5000] if base_resp else "").lower()
             for param in params:
                 for payload in payloads:
                     test_url = inject_param(url, param, payload)
@@ -80,10 +83,10 @@ def run_rfi_scan(
 
                     matched = None
                     for ind in EXAMPLE_INDICATORS:
-                        if ind.lower() in body_low:
+                        if ind.lower() in body_low and ind.lower() not in base_text:
                             matched = ind
                             break
-                    if RFI_MARKER in text:
+                    if RFI_MARKER in text and RFI_MARKER.lower() not in base_text:
                         matched = "RFI marker reflected"
 
                     if matched:

@@ -15,6 +15,7 @@ from concurrent.futures import ThreadPoolExecutor, as_completed
 
 sys.path.insert(0, str(Path(__file__).resolve().parents[2]))
 from modules.utils.utils_request import HTTPClient, normalize_url
+from modules.utils.utils_soft404 import Soft404Detector
 from modules.utils.report import ScanResult
 from config.settings import ADMIN_PATHS
 
@@ -27,13 +28,17 @@ ADMIN_INDICATORS = [
 ]
 
 
-def _probe_admin(client: HTTPClient, base: str, path: str) -> Dict:
+def _probe_admin(client: HTTPClient, base: str, path: str, detector: Soft404Detector = None) -> Dict:
     """Probe satu admin path."""
     url = base.rstrip("/") + path if path.startswith("/") else base.rstrip("/") + "/" + path
     try:
         resp = client.get(url)
         if not resp:
             return {"path": path, "url": url, "status": None, "found": False}
+
+        # Response identik dengan soft-404 → bukan halaman admin.
+        if detector is not None and detector.is_soft_404(resp):
+            return {"path": path, "url": url, "status": resp.status_code, "found": False, "soft404": True}
 
         text_low = resp.text.lower()[:3000]
         confidence = 0
@@ -94,8 +99,9 @@ def run_admin_scan(
 
     try:
         with HTTPClient(timeout=timeout, threads=threads, delay=delay, proxy=proxy) as client:
+            detector = Soft404Detector(client, base_url)
             with ThreadPoolExecutor(max_workers=threads) as ex:
-                futures = {ex.submit(_probe_admin, client, base_url, p): p for p in paths}
+                futures = {ex.submit(_probe_admin, client, base_url, p, detector): p for p in paths}
                 for fut in as_completed(futures):
                     try:
                         res = fut.result()

@@ -89,6 +89,7 @@ def run_cmdi_scan(
 
             for param in params:
                 base_val = url_params.get(param, "1")
+                found_for_param = False
                 for payload in payloads:
                     is_time = "sleep" in payload.lower() or "ping" in payload.lower()
                     if is_time and not test_time_based:
@@ -117,6 +118,11 @@ def run_cmdi_scan(
                             "evidence": finding.get("evidence", ""), "url": test_url,
                             "confidence": finding.get("confidence", 0),
                         })
+                        found_for_param = True
+                        break
+                    if found_for_param:
+                        break
+                # Satu parameter cukup satu temuan terverifikasi.
 
         result["findings"] = analyze_cmdi_findings(result)
 

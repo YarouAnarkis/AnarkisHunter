@@ -16,6 +16,7 @@ from concurrent.futures import ThreadPoolExecutor, as_completed
 
 sys.path.insert(0, str(Path(__file__).resolve().parents[2]))
 from modules.utils.utils_request import HTTPClient, normalize_url
+from modules.utils.utils_soft404 import Soft404Detector
 from modules.utils.report import ScanResult
 from config.settings import SENSITIVE_FILES
 
@@ -36,13 +37,20 @@ CONFIRM_PATTERNS = {
 }
 
 
-def _probe_file(client: HTTPClient, base: str, path: str) -> Dict:
+def _probe_file(client: HTTPClient, base: str, path: str, detector: Soft404Detector = None) -> Dict:
     """Probe satu file."""
     url = base.rstrip("/") + "/" + path.lstrip("/")
     try:
         resp = client.get(url)
         if not resp:
             return {"path": path, "url": url, "status": None, "found": False}
+
+        # Kalau response = halaman soft-404 server, bukan file nyata.
+        if detector is not None and detector.is_soft_404(resp):
+            return {
+                "path": path, "url": url, "status": resp.status_code,
+                "size": len(resp.content), "found": False, "soft404": True,
+            }
 
         found = False
         confirmed = False
@@ -94,8 +102,9 @@ def run_file_scan(target: str, files: List[str] = None, threads: int = 15, timeo
 
     try:
         with HTTPClient(timeout=timeout) as client:
+            detector = Soft404Detector(client, base_url)
             with ThreadPoolExecutor(max_workers=threads) as ex:
-                futures = {ex.submit(_probe_file, client, base_url, f): f for f in files}
+                futures = {ex.submit(_probe_file, client, base_url, f, detector): f for f in files}
                 for fut in as_completed(futures):
                     try:
                         res = fut.result()

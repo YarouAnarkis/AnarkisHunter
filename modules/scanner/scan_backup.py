@@ -20,6 +20,7 @@ from concurrent.futures import ThreadPoolExecutor, as_completed
 
 sys.path.insert(0, str(Path(__file__).resolve().parents[2]))
 from modules.utils.utils_request import HTTPClient, normalize_url
+from modules.utils.utils_soft404 import Soft404Detector
 from modules.utils.report import ScanResult
 
 
@@ -77,7 +78,7 @@ def _generate_backup_variants(base_paths: List[str]) -> List[str]:
     return sorted(variants)
 
 
-def _probe_backup(client: HTTPClient, base: str, path: str) -> Dict:
+def _probe_backup(client: HTTPClient, base: str, path: str, detector: Soft404Detector = None) -> Dict:
     """Probe single backup path."""
     url = base.rstrip("/") + "/" + path.lstrip("/")
     try:
@@ -90,12 +91,16 @@ def _probe_backup(client: HTTPClient, base: str, path: str) -> Dict:
             if not resp:
                 return {"path": path, "url": url, "found": False}
 
+        size = int(resp.headers.get("Content-Length", 0) or len(resp.content or b""))
+        if detector is not None and detector.is_soft_404(resp, size_override=size):
+            return {"path": path, "url": url, "found": False, "soft404": True}
+
         found = resp.status_code == 200
         return {
             "path": path,
             "url": url,
             "status": resp.status_code,
-            "size": int(resp.headers.get("Content-Length", 0) or len(resp.content or b"")),
+            "size": size,
             "content_type": resp.headers.get("Content-Type", "")[:50],
             "found": found,
         }
@@ -125,8 +130,9 @@ def run_backup_scan(
 
     try:
         with HTTPClient(timeout=timeout) as client:
+            detector = Soft404Detector(client, base_url)
             with ThreadPoolExecutor(max_workers=threads) as ex:
-                futures = {ex.submit(_probe_backup, client, base_url, v): v for v in variants}
+                futures = {ex.submit(_probe_backup, client, base_url, v, detector): v for v in variants}
                 for fut in as_completed(futures):
                     try:
                         res = fut.result()

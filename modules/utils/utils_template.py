@@ -17,6 +17,7 @@ import sys
 import re
 import time
 import json
+import threading
 from pathlib import Path
 from typing import Optional, Dict, List, Any, Tuple
 from dataclasses import dataclass, field
@@ -72,7 +73,16 @@ class TemplateEngine:
     def __init__(self, timeout: int = 10, threads: int = 10):
         self.timeout = timeout
         self.threads = threads
-        self._session = self._create_session()
+        self._local = threading.local()
+
+    @property
+    def _session(self):
+        """Satu requests.Session per thread (Session tidak thread-safe)."""
+        sess = getattr(self._local, "session", None)
+        if sess is None:
+            sess = self._create_session()
+            self._local.session = sess
+        return sess
 
     def _create_session(self):
         if not REQUESTS_AVAILABLE:
@@ -80,7 +90,7 @@ class TemplateEngine:
         session = requests.Session()
         session.verify = False
         session.headers.update({
-            "User-Agent": "AnarkisHunter/3.0 TemplateEngine",
+            "User-Agent": "AnarkisHunter/3.1 TemplateEngine",
         })
         return session
 
@@ -234,55 +244,55 @@ class TemplateEngine:
         matched_pattern = ""
         evidence = ""
 
+        headers_text = "\n".join(f"{k}: {v}" for k, v in response.headers.items())
         for matcher in matchers:
             m_type = matcher.get("type", "word")
-            condition = matcher.get("condition", "or").lower()
+            negate = bool(matcher.get("negate", False))
+            part = matcher.get("part", "header" if m_type == "header" else "body")
+            hit = False
 
             if m_type == "status":
                 codes = matcher.get("status", [200])
+                if isinstance(codes, int):
+                    codes = [codes]
                 hit = response.status_code in codes
-                results.append(hit)
                 if hit:
                     matched_pattern = f"status:{response.status_code}"
 
-            elif m_type == "word":
+            elif m_type in ("word", "header"):
                 words = matcher.get("words", [])
                 word_condition = matcher.get("condition", "or").lower()
-                body = response.text.lower()
-                hits = [w.lower() in body for w in words]
-
-                if word_condition == "and":
-                    hit = all(hits)
-                else:
-                    hit = any(hits)
-
-                results.append(hit)
+                target = headers_text if part == "header" else response.text
+                case_sensitive = bool(matcher.get("case_sensitive", False))
+                hay = target if case_sensitive else target.lower()
+                hits = []
+                for w in words:
+                    needle = w if case_sensitive else w.lower()
+                    hits.append(needle in hay)
+                hit = all(hits) if word_condition == "and" else any(hits)
                 if hit:
                     found = [w for w, h in zip(words, hits) if h]
                     matched_pattern = f"words:{found[0]}" if found else ""
-                    # Ambil konteks evidence
-                    for w in found[:1]:
-                        idx = body.find(w.lower())
+                    if found:
+                        idx = hay.find(found[0] if case_sensitive else found[0].lower())
                         if idx >= 0:
-                            evidence = response.text[max(0, idx-30):idx+80]
+                            evidence = target[max(0, idx-30):idx+80]
 
             elif m_type == "regex":
                 patterns = matcher.get("regex", [])
-                body = response.text
+                target = headers_text if part == "header" else response.text
                 regex_condition = matcher.get("condition", "or").lower()
+                flags = 0 if matcher.get("case_sensitive") else re.IGNORECASE
                 hits = []
                 for pat in patterns:
-                    m = re.search(pat, body, re.IGNORECASE)
+                    try:
+                        m = re.search(pat, target, flags)
+                    except re.error:
+                        m = None
                     hits.append(bool(m))
                     if m and not evidence:
                         evidence = m.group(0)[:100]
-
-                if regex_condition == "and":
-                    hit = all(hits)
-                else:
-                    hit = any(hits)
-
-                results.append(hit)
+                hit = all(hits) if regex_condition == "and" else any(hits)
                 if hit:
                     matched_pattern = f"regex:{patterns[0][:50]}"
 
@@ -291,9 +301,15 @@ class TemplateEngine:
                 tolerance = matcher.get("tolerance", 100)
                 actual = len(response.content)
                 hit = abs(actual - expected) <= tolerance
-                results.append(hit)
                 if hit:
                     matched_pattern = f"size:{actual}"
+
+            if negate:
+                hit = not hit
+                if hit:
+                    matched_pattern = f"not-{m_type}"
+
+            results.append(hit)
 
         # Semua matcher harus terpenuhi (AND logic antar matchers)
         overall = all(results) if results else False

@@ -24,7 +24,9 @@ def setup_logger(
     LOGS_DIR.mkdir(exist_ok=True)
 
     ts = datetime.now().strftime("%Y%m%d_%H%M%S")
-    domain = target.replace("://", "_").replace("/", "_").replace(":", "_")[:50] if target else "scan"
+    import re as _re
+    domain = target.replace("://", "_").replace("/", "_").replace(":", "_") if target else "scan"
+    domain = _re.sub(r"[^A-Za-z0-9._-]+", "_", domain).strip("_")[:50] or "scan"
     log_file = LOGS_DIR / f"anarkishunter_{domain}_{ts}.log"
 
     logger = logging.getLogger(name)

@@ -94,6 +94,7 @@ def run_lfi_scan(
             seen = set()
 
             for param in params:
+                found_for_param = False
                 for payload in payloads:
                     variants = waf_bypass.generate_bypass_variants(payload, url, param)
                     for variant in variants:
@@ -121,6 +122,10 @@ def run_lfi_scan(
                             "type": finding.get("type", "LFI"),
                             "confidence": finding.get("confidence", 0),
                         })
+                        found_for_param = True
+                        break
+                    if found_for_param:
+                        break
 
         result["findings"] = analyze_lfi_findings(result)
 

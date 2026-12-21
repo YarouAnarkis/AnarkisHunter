@@ -22,10 +22,10 @@ for _dir in [REPORTS_DIR, LOGS_DIR, DATABASE_DIR]:
 
 # ─── Tool Info ───────────────────────────────────────────────────────────────
 TOOL_NAME = "AnarkisHunter"
-TOOL_VERSION = "2.0.0"
-TOOL_AUTHOR = "AnarkisHunter Team"
-TOOL_DESCRIPTION = "Professional Web Penetration Testing Toolkit"
-TOOL_GITHUB = "https://github.com/yourusername/AnarkisHunter"
+TOOL_VERSION = "4.1.0"
+TOOL_AUTHOR = "YarouAnarkis"
+TOOL_DESCRIPTION = "All-in-One Web Penetration Testing Toolkit"
+TOOL_GITHUB = "https://github.com/YarouAnarkis/AnarkisHunter"
 TOOL_LICENSE = "MIT"
 
 # ─── Default Network Settings ────────────────────────────────────────────────
@@ -34,7 +34,7 @@ DEFAULT_THREADS = 10          # jumlah thread
 DEFAULT_DELAY = 0             # detik antar request
 DEFAULT_MAX_RETRIES = 3
 DEFAULT_FOLLOW_REDIRECTS = True
-DEFAULT_VERIFY_SSL = False    # disable untuk lab testing
+DEFAULT_VERIFY_SSL = False    # default lab-friendly; aktifkan dengan --verify-ssl
 DEFAULT_MAX_DEPTH = 3         # kedalaman crawl
 DEFAULT_MAX_PAGES = 500       # maksimum halaman crawl
 
@@ -66,7 +66,7 @@ PAYLOAD_LFI = PAYLOADS_DIR / "lfi.txt"
 PAYLOAD_CMD = PAYLOADS_DIR / "cmd.txt"
 
 # ─── Database ────────────────────────────────────────────────────────────────
-DATABASE_URL = f"sqlite:///{DATABASE_DIR}/results.db"
+DATABASE_URL = f"sqlite:///{DATABASE_DIR}/anarkishunter.db"
 
 # ─── Report Settings ─────────────────────────────────────────────────────────
 REPORT_FORMATS = ["txt", "html", "json", "md", "pdf"]

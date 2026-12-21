@@ -10,6 +10,8 @@ Usage standalone:
 """
 
 import asyncio
+import itertools
+import random
 import time
 import sys
 import threading
@@ -84,6 +86,139 @@ def reset_request_stats() -> RequestStats:
     return _global_stats
 
 
+# Global HTTP overrides (dipakai oleh --stealth / --header / --cookie-file dari CLI)
+_GLOBAL_USER_AGENT: Optional[str] = None
+_GLOBAL_HEADERS: Dict[str, str] = {}
+
+# ── Response cache (per-scan) ────────────────────────────────────────────────
+_CACHE_ENABLED: bool = False
+_CACHE: Dict[Any, "HTTPResponse"] = {}
+_CACHE_LOCK = threading.Lock()
+_CACHE_MAX = 2048
+_CACHE_HITS = 0
+_CACHE_MISSES = 0
+
+# ── Adaptive rate limiter ────────────────────────────────────────────────────
+_RATE_LOCK = threading.Lock()
+_GLOBAL_RPS: float = 0.0          # 0 = tidak dibatasi (kecuali adaptive delay)
+_NEXT_ALLOWED: float = 0.0
+_ADAPTIVE_EXTRA: float = 0.0      # detik tambahan setelah 429/503
+
+# ── Session refresh callback (auto re-login saat sesi kedaluwarsa) ───────────
+_GLOBAL_SESSION_REFRESH: Optional[Callable[[], Optional[str]]] = None
+_GLOBAL_VERIFY_SSL: Optional[bool] = None
+
+# ── Proxy rotation & request jitter ─────────────────────────────────────────
+_GLOBAL_PROXIES: List[str] = []
+_PROXY_CYCLE = itertools.cycle([None])  # diisi ulang oleh configure_http
+_GLOBAL_JITTER: float = 0.0               # jeda acak 0..jitter detik per request
+
+
+def configure_http(
+    user_agent: Optional[str] = None,
+    headers: Optional[Dict[str, str]] = None,
+    cache: Optional[bool] = None,
+    rps: Optional[float] = None,
+    session_refresh: Optional[Callable[[], Optional[str]]] = None,
+    verify_ssl: Optional[bool] = None,
+    proxies: Optional[List[str]] = None,
+    jitter: Optional[float] = None,
+) -> None:
+    """Set UA / header / cache / rate-limit / refresh callback / proxy / jitter global."""
+    global _GLOBAL_USER_AGENT, _CACHE_ENABLED, _GLOBAL_RPS, _GLOBAL_SESSION_REFRESH
+    global _GLOBAL_VERIFY_SSL, _GLOBAL_PROXIES, _PROXY_CYCLE, _GLOBAL_JITTER
+    if user_agent:
+        _GLOBAL_USER_AGENT = user_agent
+    if headers:
+        _GLOBAL_HEADERS.update(headers)
+    if cache is not None:
+        _CACHE_ENABLED = bool(cache)
+    if rps is not None:
+        _GLOBAL_RPS = max(0.0, float(rps))
+    if session_refresh is not None:
+        _GLOBAL_SESSION_REFRESH = session_refresh
+    if verify_ssl is not None:
+        _GLOBAL_VERIFY_SSL = bool(verify_ssl)
+    if proxies is not None:
+        clean = [p.strip() for p in proxies if p and p.strip() and not p.strip().startswith("#")]
+        _GLOBAL_PROXIES = clean
+        _PROXY_CYCLE = itertools.cycle(clean) if clean else itertools.cycle([None])
+    if jitter is not None:
+        _GLOBAL_JITTER = max(0.0, float(jitter))
+
+
+def _next_proxy() -> Optional[str]:
+    """Proxy berikutnya dari daftar --proxy-file (rotasi per HTTPClient)."""
+    if not _GLOBAL_PROXIES:
+        return None
+    try:
+        return next(_PROXY_CYCLE)
+    except Exception:
+        return None
+
+
+def clear_cache() -> None:
+    """Kosongkan cache respons (dipanggil per target / setelah re-login)."""
+    global _CACHE_HITS, _CACHE_MISSES
+    with _CACHE_LOCK:
+        _CACHE.clear()
+        _CACHE_HITS = 0
+        _CACHE_MISSES = 0
+
+
+def get_cache_stats() -> Dict[str, int]:
+    with _CACHE_LOCK:
+        return {"entries": len(_CACHE), "hits": _CACHE_HITS, "misses": _CACHE_MISSES}
+
+
+def _throttle() -> None:
+    """Rate limiter global (--rps) + adaptive delay setelah 429/503."""
+    global _NEXT_ALLOWED
+    if _GLOBAL_RPS <= 0 and _ADAPTIVE_EXTRA <= 0:
+        return
+    with _RATE_LOCK:
+        now = time.time()
+        wait = _NEXT_ALLOWED - now
+        if wait > 0:
+            time.sleep(min(wait, 30.0))
+            now = time.time()
+        interval = (1.0 / _GLOBAL_RPS) if _GLOBAL_RPS > 0 else 0.0
+        _NEXT_ALLOWED = max(now, _NEXT_ALLOWED) + interval + _ADAPTIVE_EXTRA
+
+
+def _note_status(status_code: int) -> None:
+    """429/503 → pelan otomatis; sukses → perlahan kembali normal."""
+    global _ADAPTIVE_EXTRA
+    if status_code in (429, 503):
+        _ADAPTIVE_EXTRA = min(_ADAPTIVE_EXTRA + 0.5, 8.0)
+    elif _ADAPTIVE_EXTRA > 0:
+        _ADAPTIVE_EXTRA = max(0.0, _ADAPTIVE_EXTRA * 0.85 - 0.01)
+
+
+def _cache_key(method: str, url: str, kwargs: Dict[str, Any]) -> Optional[Any]:
+    if method not in ("GET", "HEAD"):
+        return None
+    if kwargs.get("data") is not None or kwargs.get("json") is not None:
+        return None
+    # Payload time-based jangan di-cache agar pengukuran waktu tetap valid.
+    probe = f"{url} {kwargs.get('params') or ''}".lower()
+    if any(k in probe for k in ("sleep", "waitfor", "benchmark", "pg_sleep")):
+        return None
+    params = kwargs.get("params")
+    if isinstance(params, dict):
+        params = tuple(sorted((str(k), str(v)) for k, v in params.items()))
+    return (method, url, params)
+
+
+def _parse_cookie_string(cookie_str: str) -> Dict[str, str]:
+    out: Dict[str, str] = {}
+    for part in (cookie_str or "").split(";"):
+        if "=" in part:
+            k, v = part.split("=", 1)
+            out[k.strip()] = v.strip()
+    return out
+
+
 def _run_sync(coro):
     """Run async coroutine from sync context."""
     try:
@@ -137,21 +272,28 @@ class HTTPClient:
         self.delay = delay
         self.max_retries = max_retries
         self.follow_redirects = follow_redirects
+        if verify_ssl is DEFAULT_VERIFY_SSL and _GLOBAL_VERIFY_SSL is not None:
+            verify_ssl = _GLOBAL_VERIFY_SSL
         self.verify_ssl = verify_ssl
         self.threads = threads
         self.stats = stats or _global_stats
 
         self.headers = {
-            "User-Agent": user_agent,
+            "User-Agent": user_agent if user_agent != DEFAULT_USER_AGENT else (_GLOBAL_USER_AGENT or DEFAULT_USER_AGENT),
             "Accept": "text/html,application/xhtml+xml,application/xml;q=0.9,*/*;q=0.8",
             "Accept-Language": "en-US,en;q=0.5",
             "Accept-Encoding": "gzip, deflate",
             "Connection": "keep-alive",
         }
+        if _GLOBAL_HEADERS:
+            self.headers.update(_GLOBAL_HEADERS)
         if headers:
             self.headers.update(headers)
 
         self.cookies = cookies or {}
+        # --proxy-file: rotasi proxy per HTTPClient kalau --proxy tidak di-set
+        if proxy is None and _GLOBAL_PROXIES:
+            proxy = _next_proxy()
         self.proxy = proxy
 
         self._limits = httpx.Limits(
@@ -160,27 +302,132 @@ class HTTPClient:
         )
         self._timeout = httpx.Timeout(float(timeout), connect=float(timeout))
         self._async_client: Optional[httpx.AsyncClient] = None
+        self._sync_client: Optional[httpx.Client] = None
+        self._sync_lock = threading.Lock()
         self._loop: Optional[asyncio.AbstractEventLoop] = None
         self._closed = False
 
-    def _build_client(self) -> httpx.AsyncClient:
-        transport = None
-        if not self.verify_ssl:
-            transport = httpx.AsyncHTTPTransport(verify=False)
-
+    def _client_kwargs(self) -> Dict[str, Any]:
         kwargs: Dict[str, Any] = {
             "headers": self.headers,
             "cookies": self.cookies,
             "timeout": self._timeout,
             "follow_redirects": self.follow_redirects,
-            "limits": self._limits,
         }
         if self.proxy:
             kwargs["proxy"] = self.proxy
-        if transport:
-            kwargs["transport"] = transport
+        return kwargs
 
+    def _build_client(self) -> httpx.AsyncClient:
+        kwargs = self._client_kwargs()
+        kwargs["limits"] = self._limits
+        if not self.verify_ssl:
+            kwargs["transport"] = httpx.AsyncHTTPTransport(verify=False)
         return httpx.AsyncClient(**kwargs)
+
+    def _build_sync_client(self) -> httpx.Client:
+        """Satu httpx.Client sync per HTTPClient → connection pooling nyata."""
+        kwargs = self._client_kwargs()
+        kwargs["limits"] = self._limits
+        if not self.verify_ssl:
+            kwargs["verify"] = False
+        return httpx.Client(**kwargs)
+
+    def _ensure_sync_client(self) -> httpx.Client:
+        if self._sync_client is None or self._sync_client.is_closed:
+            self._sync_client = self._build_sync_client()
+        return self._sync_client
+
+    def _sync_request(self, method: str, url: str, **kwargs) -> Optional[HTTPResponse]:
+        """Sync request dengan cache, rate-limit, retry/backoff, dan session refresh."""
+        global _CACHE_HITS, _CACHE_MISSES
+        if self.delay > 0:
+            time.sleep(self.delay)
+        if _GLOBAL_JITTER > 0:
+            time.sleep(random.uniform(0.0, _GLOBAL_JITTER))
+
+        ckey = _cache_key(method, url, kwargs) if _CACHE_ENABLED else None
+        if ckey is not None:
+            with _CACHE_LOCK:
+                hit = _CACHE.get(ckey)
+                if hit is not None:
+                    _CACHE_HITS += 1
+                    return hit
+
+        client = self._ensure_sync_client()
+        refreshed = False
+
+        for attempt in range(self.max_retries):
+            _throttle()
+            start = time.time()
+            try:
+                response = client.request(method, url, **kwargs)
+                elapsed = time.time() - start
+                _note_status(response.status_code)
+
+                if response.status_code == 429:
+                    self.stats.record(success=False, rate_limited=True)
+                    time.sleep(min(2 ** (attempt + 1), 30))
+                    self.stats.record(retry=True)
+                    continue
+
+                self.stats.record(success=True)
+
+                # Auto re-login bila sesi kedaluwarsa (redirect ke halaman login)
+                if (_GLOBAL_SESSION_REFRESH is not None and not refreshed and self.cookies):
+                    loc = (response.headers.get("location", "") or "").lower()
+                    if response.status_code in (401, 403) or (
+                        response.status_code in (301, 302, 303, 307, 308)
+                        and any(k in loc for k in ("login", "signin", "sign-in", "auth"))
+                    ):
+                        try:
+                            new_cookie = _GLOBAL_SESSION_REFRESH()
+                            if new_cookie:
+                                refreshed = True
+                                self.cookies = _parse_cookie_string(new_cookie)
+                                client.headers["Cookie"] = new_cookie
+                                self.stats.record(retry=True)
+                                continue
+                        except Exception:
+                            pass
+
+                wrapped = HTTPResponse(response, elapsed)
+                if ckey is not None:
+                    with _CACHE_LOCK:
+                        if len(_CACHE) >= _CACHE_MAX:
+                            # buang ~10% entri terlama (FIFO sederhana)
+                            for old_key in list(_CACHE.keys())[: _CACHE_MAX // 10]:
+                                _CACHE.pop(old_key, None)
+                        _CACHE[ckey] = wrapped
+                        _CACHE_MISSES += 1
+                return wrapped
+
+            except httpx.TimeoutException:
+                self.stats.record(success=False)
+                if attempt == self.max_retries - 1:
+                    return None
+                time.sleep(2 ** attempt)
+                self.stats.record(retry=True)
+
+            except httpx.ConnectError:
+                self.stats.record(success=False)
+                if attempt == self.max_retries - 1:
+                    return None
+                time.sleep(2 ** attempt)
+                self.stats.record(retry=True)
+
+            except httpx.HTTPStatusError:
+                self.stats.record(success=False)
+                return None
+
+            except Exception:
+                self.stats.record(success=False)
+                if attempt == self.max_retries - 1:
+                    return None
+                time.sleep(2 ** attempt)
+                self.stats.record(retry=True)
+
+        return None
 
     async def _ensure_client(self) -> httpx.AsyncClient:
         if self._async_client is None or self._closed:
@@ -284,25 +531,34 @@ class HTTPClient:
     # ─── Sync Methods (backward compatibility) ───────────────────────────────
 
     def get(self, url: str, params: Optional[Dict] = None, **kwargs) -> Optional[HTTPResponse]:
-        return _run_sync(self.aget(url, params=params, **kwargs))
+        return self._sync_request("GET", url, params=params, **kwargs)
 
     def post(
         self, url: str, data: Optional[Dict] = None,
         json: Optional[Dict] = None, **kwargs,
     ) -> Optional[HTTPResponse]:
-        return _run_sync(self.apost(url, data=data, json=json, **kwargs))
+        req_kwargs = {}
+        if data is not None:
+            req_kwargs["data"] = data
+        if json is not None:
+            req_kwargs["json"] = json
+        req_kwargs.update(kwargs)
+        return self._sync_request("POST", url, **req_kwargs)
 
     def put(self, url: str, data: Optional[Dict] = None, **kwargs) -> Optional[HTTPResponse]:
-        return _run_sync(self.aput(url, data=data, **kwargs))
+        return self._sync_request("PUT", url, data=data, **kwargs)
 
     def delete(self, url: str, **kwargs) -> Optional[HTTPResponse]:
-        return _run_sync(self.adelete(url, **kwargs))
+        return self._sync_request("DELETE", url, **kwargs)
 
     def head(self, url: str, **kwargs) -> Optional[HTTPResponse]:
-        return _run_sync(self.ahead(url, **kwargs))
+        return self._sync_request("HEAD", url, **kwargs)
 
     def options(self, url: str, **kwargs) -> Optional[HTTPResponse]:
-        return _run_sync(self.aoptions(url, **kwargs))
+        return self._sync_request("OPTIONS", url, **kwargs)
+
+    def request(self, method: str, url: str, **kwargs) -> Optional[HTTPResponse]:
+        return self._sync_request(method.upper(), url, **kwargs)
 
     async def aclose(self):
         if self._async_client and not self._closed:
@@ -311,7 +567,22 @@ class HTTPClient:
             self._closed = True
 
     def close(self):
-        _run_sync(self.aclose())
+        with self._sync_lock:
+            if self._sync_client is not None and not self._sync_client.is_closed:
+                try:
+                    self._sync_client.close()
+                except Exception:
+                    pass
+            self._sync_client = None
+        try:
+            asyncio.get_running_loop()
+        except RuntimeError:
+            # Tidak ada loop aktif → aman aclose via asyncio.run
+            if self._async_client is not None:
+                try:
+                    asyncio.run(self.aclose())
+                except Exception:
+                    pass
 
     async def __aenter__(self):
         await self._ensure_client()
